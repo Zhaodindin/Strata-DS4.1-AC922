@@ -1,6 +1,6 @@
 # Strata DS4.1 AC922
 
-[Strata](https://github.com/Niko1221/Strata) 的一个 fork，基于上游 v0.2.47（`03bfd7f`）。这里记录我们在 **IBM AC922（POWER9）+ 6× Tesla V100-SXM2-16GB** 上运行 **DeepSeek V4.1 Flash 1214 Uncensored GSQ-RCO IQ2_XXS** 的配置、补丁和实测基线。
+[Strata](https://github.com/Niko1221/Strata) 的一个 fork，基于上游 v0.2.47（`03bfd7f`）。这里记录我们在 **IBM AC922（POWER9）+ 6× Tesla V100-SXM2-16GB** 上运行 **DeepSeek V4.1 Flash 1214 GSQ-RCO IQ2_XXS** 的配置、补丁和实测基线。
 
 - 分支：`ac922-v0247`
 - 配置与代码基线 commit：`c11f6e08918b90878d49a1310b6b09f3acf12da7`
@@ -12,7 +12,7 @@
 | 项目 | 值 |
 |---|---|
 | 机器 | IBM AC922, POWER9 `ppc64le`, 6× Tesla V100-SXM2-16GB（sm_70） |
-| 模型 | DeepSeek V4.1 Flash 1214 Uncensored GSQ-RCO (`deepseek41`)，**IQ2_XXS**，7 片 GGUF，`pack-vision` |
+| 模型 | DeepSeek V4.1 Flash 1214 GSQ-RCO (`deepseek41`)，**IQ2_XXS**，7 片 GGUF，`pack-vision` |
 | 并行 | `--tp 3 --dspark-tp 3`；`DS4_SPLIT=20,20`（两组各 20 个 trunk 层） |
 | Attention | `DS4_HEAD_SPLIT=1`（TP3 组内 16/24/24 个头）；`DS4_ATTN_SPLIT=1`（split-KV sparse attention）；`DS4_AR_WIN_PEER=1` |
 | DSpark | `--dspark on --dspark-conf 0.65 --dspark-block 6 --dspark-tp 3` |
@@ -84,6 +84,6 @@ numactl --membind=0,8 -- env PYTHONPATH="$PWD" \
 - [eelgaev/Strata-AC922](https://github.com/eelgaev/Strata-AC922)：AC922 上 Strata 的早期移植、限制和部署记录。
 - [mw00/project-maya](https://github.com/mw00/project-maya)：AC922 上的内存 / NUMA 经验；其部分代码已经在上游，声明沿用上游。
 - [penink-WH/lapilli-ppc64le-power9](https://github.com/penink-WH/lapilli-ppc64le-power9)：6×V100 / POWER9 的构建与量化参考。
-- 模型：[AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF](https://huggingface.co/AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF) 的 **IQ2_XXS** 七片。
+- 模型：来自 [AtomicChat](https://huggingface.co/AtomicChat) 的 DeepSeek-V4.1-Flash-1214 GSQ-RCO，**IQ2_XXS** 七片。
 
 许可证与声明以各仓库和本仓库的 `LICENSE` / `notices/` 为准。
