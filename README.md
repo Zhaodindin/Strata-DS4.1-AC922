@@ -28,6 +28,7 @@
 |---|---|
 | 短热 decode，30 次 | 中位 **56.85 tok/s**，均值 56.75；`verify_ms` 中位 22.72 |
 | prefill，296-token prompt | 冷启动中位 **967.55 ms / 305.9 tok/s**；热身后中位 **713.65 ms / 414.8 tok/s** |
+| prefill，30,000 字符 prompt（约 17.1K tokens），5 条新 prompt | 中位 **12,347 ms / 1,388.8 tok/s**（均值 12,381 ms / 1,385.3 tok/s） |
 | 缓存 decode，30,000 字符 prompt（约 17.1K tokens），6 个 seed × 128 token | 中位 **51.55 tok/s**；draft 接受数中位 37.5 |
 
 绝对数值会随频率、温度和后台负载波动；这里记录的是当天默认配置的参考基线。测量方法见 [docs/AC922.md](docs/AC922.md)。
