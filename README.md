@@ -1,6 +1,6 @@
 # Strata DS4.1 AC922
 
-[Strata](https://github.com/Niko1221/Strata) 的一个 fork，基于上游 v0.2.47（`03bfd7f`）。这里记录我们在 **IBM AC922（POWER9）+ 6× Tesla V100-SXM2-16GB** 上运行 DeepSeek V4.1 Flash 的配置、补丁和实测基线。
+[Strata](https://github.com/Niko1221/Strata) 的一个 fork，基于上游 v0.2.47（`03bfd7f`）。这里记录我们在 **IBM AC922（POWER9）+ 6× Tesla V100-SXM2-16GB** 上运行 **DeepSeek V4.1 Flash UD-IQ2_XXS** 的配置、补丁和实测基线。
 
 - 分支：`ac922-v0247`
 - 配置与代码基线 commit：`c11f6e08918b90878d49a1310b6b09f3acf12da7`
@@ -12,7 +12,7 @@
 | 项目 | 值 |
 |---|---|
 | 机器 | IBM AC922, POWER9 `ppc64le`, 6× Tesla V100-SXM2-16GB（sm_70） |
-| 模型 | DeepSeek V4.1 Flash (`deepseek41`)，`pack-vision` |
+| 模型 | DeepSeek V4.1 Flash 1214 (`deepseek41`)，**UD-IQ2_XXS**，`pack-vision` |
 | 并行 | `--tp 3 --dspark-tp 3`；`DS4_SPLIT=20,20`（两组各 20 个 trunk 层） |
 | Attention | `DS4_HEAD_SPLIT=1`（TP3 组内 16/24/24 个头）；`DS4_ATTN_SPLIT=1`（split-KV sparse attention）；`DS4_AR_WIN_PEER=1` |
 | DSpark | `--dspark on --dspark-conf 0.65 --dspark-block 6 --dspark-tp 3` |
