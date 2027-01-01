@@ -56,23 +56,18 @@ cmake -S engine/src/dsv41 -B build-ac922 \
   -DCMAKE_CXX_FLAGS='-mcpu=power9 -maltivec -mvsx' \
   -DSTRATA_ENABLE_CUDA=ON -DSTRATA_ENABLE_HIP=OFF -DSTRATA_BUILD_TESTS=OFF
 cmake --build build-ac922 -j16
-
-export DS4_SPLIT=20,20
-export DS4_HEAD_SPLIT=1
-export DS4_ATTN_SPLIT=1
-export DS4_AR_WIN_PEER=1
-unset DS4_AR_PEER DS4_AR_F16 DS4_PROF DS4_PROF_SPEC DS4_STREAM
-
-build-ac922/strata-dsv41 --serve \
-  --pack /path/to/pack-vision --gpus 0,1,2,3,4,5 \
-  --max-context 524288 --eos 1 \
-  --vision on --vision-mode gpu --vision-resident \
-  --dspark on --dspark-conf 0.65 --dspark-block 6 --dspark-tp 3 \
-  --mmap-experts on --reserve-mib 512 --ssd-cache 160 --prefill-chunk 3072 \
-  --tp 3 --spec-stats
 ```
 
-模型、tokenizer 路径和其余运行环境变量按机器替换；完整说明见 [docs/AC922.md](docs/AC922.md)。
+然后编辑 [docs/ac922-config.example.json](docs/ac922-config.example.json)，把 `exe`、模型、tokenizer、日志和 `STRATA_DS4_SLOT_DIR` 换成机器上的路径。这个示例已经带上了当前基线用的关键环境变量（`DS4_SPLIT=20,20`、`DS4_HEAD_SPLIT=1`、`DS4_ATTN_SPLIT=1`、`DS4_AR_WIN_PEER=1` 等）。用上游的 terminal server 启动，不要直接把 `--serve` 当 HTTP 服务：
+
+```bash
+cd terminal
+numactl --membind=0,8 -- env PYTHONPATH="$PWD" \
+  /path/to/venv/bin/python -m serve.server \
+  --engine strata --config ../docs/ac922-config.example.json --port 18080
+```
+
+完整说明见 [docs/AC922.md](docs/AC922.md)。
 
 ## 没有保留的方向
 
