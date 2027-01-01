@@ -48,9 +48,6 @@
   "gpus_asked": true,
   "host": "127.0.0.1",
   "api_key": "none",
-  "aliases": [
-    "deepseek-v4.1-flash-1017-ud-iq2_xxs"
-  ],
   "sampling": {
     "repetition_penalty": 1.05,
     "penalty_last_n": 256
