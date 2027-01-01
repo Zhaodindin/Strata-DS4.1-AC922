@@ -936,7 +936,9 @@ inline void* huge_alloc(size_t bytes, size_t* got = nullptr) {
 
 /// Anonymous memory on NUMA node `node` of `nodes` (node < 0 or nodes < 2: wherever the first touch puts it), on huge
 /// pages where the OS gives them; nullptr if it cannot be had.
-inline void* anon_alloc(size_t bytes, int node, int nodes) {
+/// `mbind_node`: the Linux NUMA node number for mbind's mask when `node` is a compact index (POWER9 AC922 numbers its
+/// two nodes 0 and 8); -1 keeps the old meaning of `node`.  Windows keeps using `node` as before.
+inline void* anon_alloc(size_t bytes, int node, int nodes, int mbind_node = -1) {
 #if defined(_WIN32)
     if (node >= 0 && nodes > 1)
         return VirtualAllocExNuma(GetCurrentProcess(), nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE,
@@ -964,9 +966,10 @@ inline void* anon_alloc(size_t bytes, int node, int nodes) {
 #elif defined(MADV_HUGEPAGE)
     madvise(m, bytes, MADV_HUGEPAGE);
 #endif
-    if (node >= 0 && nodes > 1) {
+    const int phys = mbind_node >= 0 ? mbind_node : node;
+    if (phys >= 0 && phys < 256 && nodes > 1) {
         unsigned long mask[4] = {0, 0, 0, 0};
-        mask[node / 64] = 1ul << (node % 64);
+        mask[phys / 64] = 1ul << (phys % 64);
         syscall(SYS_mbind, m, bytes, 2 /* MPOL_BIND */, mask, 256, 0);
     }
     return m;

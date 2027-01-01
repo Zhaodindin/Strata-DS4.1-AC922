@@ -14,6 +14,10 @@
 #include <string>
 #include <vector>
 
+#if defined(__POWER9_VECTOR__)
+#include <altivec.h>
+#endif
+
 #if defined(__x86_64__) || defined(_M_X64)
 #define MX_X86 1
 #include <immintrin.h>
@@ -209,6 +213,95 @@ void rows_q_scalar(const uint8_t* w, size_t rb, int k, int r0, int r1, const voi
         }
     }
 }
+
+#if defined(__POWER9_VECTOR__)
+// POWER9 VSX rows for the int8 MXFP4 path: the same block order and FMA order as rows_q_scalar (bit for bit),
+// using vec_msum on unsigned shifted codes (w + 12, 0..24) with the activation's signed int8 values and adding
+// the activation's precomputed correction (-12 * sum x).  Groups of 8 blocks, 8 accumulators in act_lane order.
+void rows_q_ppc(const uint8_t* w, size_t rb, int k, int r0, int r1, const void* const* act, int n, float* const* y) {
+    const float* t = e8().v;
+    alignas(16) static const unsigned char lut_s[16] = {12, 13, 14, 15, 16, 18, 20, 24, 12, 11, 10, 9, 8, 6, 4, 0};
+    const __vector unsigned char lut = vec_ld(0, (const unsigned char*) lut_s);
+    const __vector unsigned char m4 = vec_splats((unsigned char) 0x0f);
+    const __vector unsigned char sh4 = vec_splats((unsigned char) 4);
+    const __vector signed int zero = vec_splats((int32_t) 0);
+    const int nb = k / kBlock;
+    const size_t aqbytes = act_qbytes(k), agroups = act_groups(k);
+    for (int r = r0; r < r1; ++r) {
+        const uint8_t* p = w + (size_t) r * rb;
+        float acc[kMxCpuMaxN][8] = {};
+        const int8_t* aq[kMxCpuMaxN];
+        const float* ad[kMxCpuMaxN];
+        const int32_t* ac[kMxCpuMaxN];
+        for (int i = 0; i < n; ++i) {
+            const uint8_t* a = (const uint8_t*) act[i];
+            aq[i] = (const int8_t*) a;
+            ad[i] = (const float*) (a + aqbytes);
+            ac[i] = (const int32_t*) (a + aqbytes + 32 * agroups);
+        }
+        for (int b = 0; b < nb; ++b, p += kBytes) {
+            const __vector unsigned char raw = (__vector unsigned char) vec_xl(0, (const unsigned char*) (p + 1));
+            const __vector unsigned char lo = vec_and(raw, m4);
+            const __vector unsigned char hi = vec_sr(raw, sh4);
+            const __vector unsigned char w0 = vec_perm(lut, lut, lo);
+            const __vector unsigned char w1 = vec_perm(lut, lut, hi);
+            const int l = act_lane(b) & 7;
+            const int qoff = (b >> 2) * 128 + (b & 3) * 16;
+            const float wscale = t[p[0]];
+            for (int i = 0; i < n; ++i) {
+                const __vector signed char a0 = vec_xl(0, (const signed char*) (aq[i] + qoff));
+                const __vector signed char a1 = vec_xl(0, (const signed char*) (aq[i] + qoff + 64));
+                __vector signed int su = vec_msum(a0, w0, zero);
+                su = vec_msum(a1, w1, su);
+                const int s = vec_extract(vec_sums(su, zero), 3) + ac[i][act_lane(b)];
+                acc[i][l] = std::fma((float) s, wscale * ad[i][act_lane(b)], acc[i][l]);
+            }
+        }
+        for (int i = 0; i < n; ++i) {
+            const float* A = acc[i];
+            y[i][r - r0] = ((A[0] + A[4]) + (A[2] + A[6])) + ((A[1] + A[5]) + (A[3] + A[7]));
+        }
+    }
+}
+
+// single-token specialization: no per-token pointer arrays/loop inside the block loop (same arithmetic, bit for bit)
+void rows_q_ppc1(const uint8_t* w, size_t rb, int k, int r0, int r1, const void* act0, float* y) {
+    const float* t = e8().v;
+    alignas(16) static const unsigned char lut_s[16] = {12, 13, 14, 15, 16, 18, 20, 24, 12, 11, 10, 9, 8, 6, 4, 0};
+    const __vector unsigned char lut = vec_ld(0, (const unsigned char*) lut_s);
+    const __vector unsigned char m4 = vec_splats((unsigned char) 0x0f);
+    const __vector unsigned char sh4 = vec_splats((unsigned char) 4);
+    const __vector signed int zero = vec_splats((int32_t) 0);
+    const int nb = k / kBlock;
+    const size_t aqbytes = act_qbytes(k), agroups = act_groups(k);
+    const uint8_t* a = (const uint8_t*) act0;
+    const int8_t* aq = (const int8_t*) a;
+    const float* ad = (const float*) (a + aqbytes);
+    const int32_t* ac = (const int32_t*) (a + aqbytes + 32 * agroups);
+    for (int r = r0; r < r1; ++r) {
+        const uint8_t* p = w + (size_t) r * rb;
+        float acc[8] = {};
+        for (int b = 0; b < nb; ++b, p += kBytes) {
+            const __vector unsigned char raw = (__vector unsigned char) vec_xl(0, (const unsigned char*) (p + 1));
+            const __vector unsigned char lo = vec_and(raw, m4);
+            const __vector unsigned char hi = vec_sr(raw, sh4);
+            const __vector unsigned char w0 = vec_perm(lut, lut, lo);
+            const __vector unsigned char w1 = vec_perm(lut, lut, hi);
+            const int al = act_lane(b);
+            const int l = al & 7;
+            const int qoff = (b >> 2) * 128 + (b & 3) * 16;
+            const float wscale = t[p[0]];
+            const __vector signed char a0 = vec_xl(0, (const signed char*) (aq + qoff));
+            const __vector signed char a1 = vec_xl(0, (const signed char*) (aq + qoff + 64));
+            __vector signed int su = vec_msum(a0, w0, zero);
+            su = vec_msum(a1, w1, su);
+            const int s = vec_extract(vec_sums(su, zero), 3) + ac[al];
+            acc[l] = std::fma((float) s, wscale * ad[al], acc[l]);
+        }
+        y[r - r0] = ((acc[0] + acc[4]) + (acc[2] + acc[6])) + ((acc[1] + acc[5]) + (acc[3] + acc[7]));
+    }
+}
+#endif
 
 // ---- which tiers this CPU runs
 struct Cpu {
@@ -406,6 +499,21 @@ void mx_rows_tier(int t, const uint8_t* w, size_t rb, int k, int r0, int r1, con
     }
 #endif
     (void) tb, (void) pf;
+#if defined(__POWER9_VECTOR__)
+    static const bool ppc_off = [] {
+        const char* v = std::getenv("DS4_MX_PPC");
+        return v != nullptr && std::atoi(v) == 0;
+    }();
+    if (!ppc_off && k % 256 == 0) {
+        if (n == 1) {
+            rows_q_ppc1(w, rb, k, r0, r1, act[0], y[0]);
+            return;
+        }
+        for (int i0 = 0; i0 < n; i0 += kMxCpuMaxN)
+            rows_q_ppc(w, rb, k, r0, r1, act + i0, std::min(kMxCpuMaxN, n - i0), y + i0);
+        return;
+    }
+#endif
     for (int i0 = 0; i0 < n; i0 += kMxCpuMaxN)
         rows_q_scalar(w, rb, k, r0, r1, act + i0, std::min(kMxCpuMaxN, n - i0), y + i0);
 }

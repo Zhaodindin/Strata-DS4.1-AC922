@@ -43,4 +43,8 @@ DotTable neon_dot_table() noexcept;      // arm/dot_neon.cpp     (Arith::Neon, I
 ActTable neon_act_table() noexcept;      // arm/act_neon.cpp
 #endif
 
+#if defined(__POWER9_VECTOR__)
+DotMtTable ppc_dot_mt_table() noexcept;  // dot_generic.cpp      (Power9 VSX multi-token kernels, Arith::Generic)
+#endif
+
 }  // namespace strata::quant

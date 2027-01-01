@@ -11,6 +11,10 @@
 #include "strata/quant/selfcheck.hpp"
 #include "strata/quant/types.hpp"
 
+#if defined(__POWER9_VECTOR__)
+#include "ds4_iq_ppc_nt.hpp"
+#endif
+
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -68,8 +72,58 @@ void dots(int type, const uint8_t* w, size_t rb, int n, const void* const* act, 
         q10_rows(w, rb, n, act, nt, out, r0, r1);
         return;
     }
+#if defined(__POWER9_VECTOR__)
+    // Ported from chaomengnan/strata-dsf-ac922 (2c34ea7 + 3c57651): the old fork's POWER9 VSX
+    // i-quant / Q3_K rows.  Current upstream has P9 dot_mt only for IQ1_S/IQ1_M/IQ2_XXS;
+    // IQ2_XS (17) is on by default; DS4_PPC_IQ=0 disables all of this, DS4_PPC_IQ_ALL=1 also
+    // takes the old rows for the types current upstream already has (for A/B / more types).
+    static const bool ppc_iq = [] {
+        const char* v = std::getenv("DS4_PPC_IQ");
+        return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+    }();
+    static const bool ppc_iq_all = [] {
+        const char* v = std::getenv("DS4_PPC_IQ_ALL");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    const bool ppc_nt_ok = ppc_nt::supported(type);
+    const bool ppc_st_ok = ppc_nt::supported_st(type);
+    const bool ppc_default = type == 17 || type == 11 || type == 18 || type == 21 || type == 22;
+    if (ppc_iq && (ppc_default || (ppc_iq_all && (ppc_nt_ok || ppc_st_ok)))) {
+        if (ppc_nt_ok && nt >= 2) {
+            int t = 0;
+            for (; t + 1 < nt; t += 2)
+                ppc_nt::rows_nt2(type, w, rb, n, act + t, 2, out + t, r0, r1);
+            if (t < nt) {
+                if (ppc_st_ok) {
+                    ppc_nt::rows_st(type, w, rb, n, act[t], out[t], r0, r1);
+                } else {
+                    dots(type, w, rb, n, act + t, 1, out + t, r0, r1);
+                }
+            }
+            return;
+        }
+        if (ppc_st_ok && nt == 1) {
+            ppc_nt::rows_st(type, w, rb, n, act[0], out[0], r0, r1);
+            return;
+        }
+    }
+#endif
     const CachedType c = cached_type(type);
     if (dbg()) std::fprintf(stderr, "ds4 cpu dots type %d n %d rows %d..%d nt %d\n", type, n, r0, r1, nt);
+#if defined(__POWER9_VECTOR__)
+    // POWER9: dot_mt's VSX row kernels handle one row-token too, and IQ2_XXS has no single-token VSX dot
+    // at all (the generic one is scalar).  DS4_CPU_MT1=0 keeps the old single-token path for an A/B.
+    static const bool ppc_mt1 = [] {
+        const char* v = std::getenv("DS4_CPU_MT1");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    // IQ1_S's single-token VSX dot is already as fast as the mt row kernel (0.98x), keep it there;
+    // IQ1_M (1.11x) and IQ2_XXS (4.75x, scalar single-token otherwise) take the mt row kernel.
+    if (nt == 1 && ppc_mt1 && c.dot_mt && c.dot_mt->fn && type != (int) sq::Type::IQ1_S) {
+        c.dot_mt->fn(n, w, rb, act, 1, out, r0, r1, 1.0f);
+        return;
+    }
+#endif
     if (nt >= 2 && c.dot_mt && c.dot_mt->fn) {
         c.dot_mt->fn(n, w, rb, act, nt, out, r0, r1, 1.0f);
         return;

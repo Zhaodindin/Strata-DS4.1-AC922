@@ -118,7 +118,7 @@ void usage() {
                  "strata-dsv41 (--model FILE.gguf|DIR [--engram PATH] [--engram-meta PATH] [--dspark FILE.gguf|on|off|none|auto] [--mmproj FILE.gguf] | --pack <dir>)\n"
                  "           [--gpus 0,1,...] [--gpu-mode split|peer] [--max-context N] [--reserve-mib N]\n"
                  "           [--vram-experts F] [--cpu-threads N] [--expert-profile FILE|none] [--profile-readonly] [--ssd-cache GB] [--ssd-policy lru|lfu|lfulru] [--no-expert-cache] [--verbose]\n"
-                 "           [--tp N] [--threads on|off] [--prefill-chunk N] [--dspark-gguf FILE.gguf] [--dspark-block N] [--dspark-conf F] [--experts N|auto]\n"
+                 "           [--tp N] [--threads on|off] [--prefill-chunk N] [--dspark-gguf FILE.gguf] [--dspark-block N] [--dspark-conf F] [--dspark-tp N] [--draft-tree 0|1|2..16] [--spec-stats] [--experts N|auto]\n"
                  "           [--vision on|off] [--vision-mode auto|cpu|gpu] [--vision-resident (--serve: keep the picture tower on the card; default: in RAM between pictures)] [--mmap-experts on|off|auto] [--decode-graphs on|off] [--parallel N (--serve: N conversations at once)]\n"
                  "           (--ids I,J,... [--images FILE] [--n N] [--dump-logits FILE] | --serve\n"
                  "           | --encode-image FILE.rgb --size WxH --dump-image OUT\n"
@@ -243,6 +243,26 @@ float dspark_cum_default(const strata::ds4::Model& m) {
     static const char* const e = std::getenv("STRATA_DS4_DSPARK_CUM");
     return strata::ds4::dspark_cum_value(e != nullptr, e != nullptr ? (float) std::atof(e) : 0.0f, m.gpus_are_gfx12(),
                                          strata::ds4::defaults_026());
+}
+
+
+// 2026-12-30 port of the AC922 production branch's DSpark baseline:
+//   STRATA_DS4_DSPARK_FIRST (default 1): always verify the first draft, even below the per-draft confidence floor;
+//   STRATA_DS4_DSPARK_COOL  (default 0): 1 restores the old cool-down (a round whose drafts were all below the floor
+//                                         makes the next round skip the drafter).
+static bool dspark_first_always() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_DS4_DSPARK_FIRST");
+        return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+    }();
+    return on;
+}
+static bool dspark_cool_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_DS4_DSPARK_COOL");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    return on;
 }
 
 // One round of decoding after `tok` (the token at pos(), not fed yet): with the drafter, its drafts while their
@@ -378,12 +398,88 @@ struct DsparkAdaptive {
 } g_dspark_adapt;
 
 static bool g_suffix_cli_set = false;
+static strata::ds4::SpecTreeConfig g_tree_cfg;
+static strata::ds4::SpecCostModel g_tree_cost;
 
 bool round(strata::ds4::Model& m, int tok, int room, bool spec, float conf_min, float temperature, float top_p, int top_k,
            float min_p, unsigned long long seed, unsigned long long& counter, std::vector<int>& out, int& offered,
-           int& accepted, std::string& err, float cum_min = -1.0f) {
+           int& accepted, std::string& err, float cum_min = -1.0f, int req_draft_tree = -1,
+           strata::ds4::SpecTreeTelemetry* tel = nullptr) {
     out.clear();
     offered = accepted = 0;
+
+    // Opt-in lossless hybrid linear+tree speculative decoding (default OFF -> zero overhead)
+    const int alloc_budget = m.draft_tree_budget();
+    int eff_tree_opt = (req_draft_tree >= 0) ? req_draft_tree : g_tree_cfg.draft_tree;
+    if (alloc_budget <= 0) eff_tree_opt = 0;
+    const int tree_room = (eff_tree_opt > 0)
+                              ? (int) std::min<int64_t>(room, std::max<int64_t>(0, m.max_context() - m.pos()))
+                              : 0;
+    if (spec && tree_room > 1 && eff_tree_opt > 0) {
+        strata::ds4::SpecTreeConfig cfg_eff = g_tree_cfg;
+        cfg_eff.draft_tree = eff_tree_opt;
+        const int budget = std::min(alloc_budget, cfg_eff.max_budget());
+        cfg_eff.draft_tree = budget;
+        if (cum_min < 0) cum_min = dspark_cum_default(m);
+
+        strata::ds4::DsparkTreeCand cand;
+        double draft_dt = 0.0;
+        const bool try_dspark = m.draft_block() > 0 && g_dspark_adapt.should_draft();
+        const double rt0 = rt_now();
+        if (try_dspark) {
+            ++g_rt.rounds;
+            static const bool tl_init = (tl_gate(false), true);
+            (void) tl_init;
+            tl_gate(true);
+            const unsigned long long rs0 = rt_seq();
+            if (!m.draft_tree_candidates(tok, cand, err, temperature, top_p, top_k, min_p, seed, counter)) return false;
+            draft_dt = rt_now() - rt0;
+            g_rt.draft += draft_dt;
+            tl_gate(false);
+            g_rt.draft_d += rt_seq() - rs0;
+            g_tree_cost.observe_draft(draft_dt);
+        }
+
+        const bool allow_suffix = true;
+        strata::ds4::TreePlan16 plan = strata::ds4::build_hybrid_spec_tree(
+            tok, tree_room, cand, m.tokens(), cfg_eff, g_tree_cost, conf_min, cum_min, temperature, allow_suffix);
+        if (plan.T > 1) {
+            int acc = 0, next = -1;
+            strata::ds4::TreeVerifyMeta meta;
+            const double rt1 = rt_now();
+            const unsigned long long rs1 = rt_seq();
+            if (!m.verify_tree(plan, temperature, top_p, top_k, min_p, seed, counter, acc, next, out, meta, err))
+                return false;
+            const double ver_wall = rt_now() - rt1;
+            g_rt.verify += ver_wall;
+            g_rt.verify_d += rt_seq() - rs1;
+            ++g_rt.spec_rounds;
+            if (!try_dspark) ++g_rt.rounds;
+            meta.propose_ms = draft_dt;
+            g_tree_cost.observe_verify(plan.T, meta.used_tree, ver_wall);
+            counter += (unsigned long long) acc + 1;
+            g_dspark_adapt.on_spec(rt_now() - rt0, acc + 1);
+            offered = plan.T - 1;
+            accepted = acc;
+            if (tel != nullptr) tel->record_round(offered, accepted, meta);
+            return true;
+        }
+        // Fallback to plain step when knapsack picks k* == 1
+        const double rt2 = rt_now();
+        const unsigned long long rs2 = rt_seq();
+        if (!m.step(tok, true, err)) return false;
+        out.push_back(m.sample(temperature, top_p, top_k, min_p, seed, counter++));
+        const double step_dt = rt_now() - rt2;
+        g_tree_cost.observe_verify(1, false, step_dt);
+        if (!try_dspark) g_dspark_adapt.on_plain(step_dt);
+        else g_dspark_adapt.on_spec(step_dt + draft_dt, 1);
+        g_rt.step += step_dt;
+        g_rt.step_d += rt_seq() - rs2;
+        ++g_rt.steps;
+        if (tel != nullptr) tel->record_plain(step_dt);
+        return true;
+    }
+
     const bool try_dspark = spec && room > 1 && m.draft_block() > 0 && g_dspark_adapt.should_draft();
     if (try_dspark) {
         std::vector<int> drafts;
@@ -395,7 +491,8 @@ bool round(strata::ds4::Model& m, int tok, int room, bool spec, float conf_min, 
         const double rt0 = rt_now();
         const unsigned long long rs0 = rt_seq();
         if (!m.draft(tok, drafts, conf, err, temperature, top_p, top_k, min_p, seed, counter)) return false;
-        g_rt.draft += rt_now() - rt0;
+        const double draft_dt = rt_now() - rt0;
+        g_rt.draft += draft_dt;
         tl_gate(false);
         g_rt.draft_d += rt_seq() - rs0;
         g_round_conf = conf;
@@ -403,16 +500,27 @@ bool round(strata::ds4::Model& m, int tok, int room, bool spec, float conf_min, 
         int keep = 0;
         if (cum_min < 0) cum_min = dspark_cum_default(m);
         float cum = 1.0f;
-        while (keep < (int) drafts.size() && keep < room - 1 && keep < g_spec_depth && conf[(size_t) keep] >= conf_min &&
-               (cum *= conf[(size_t) keep]) >= cum_min)
-            ++keep;
+        const bool first_always = dspark_first_always();
+        while (keep < (int) drafts.size() && keep < room - 1 && keep < g_spec_depth) {
+            const float cf = conf[(size_t) keep];
+            if (keep == 0 && first_always) {   // always verify at least the first draft (exact verify; no empty round)
+                cum *= cf;
+                ++keep;
+                continue;
+            }
+            if (cf >= conf_min && (cum *= cf) >= cum_min)
+                ++keep;
+            else
+                break;
+        }
         if (keep > 0) {
             drafts.resize((size_t) keep);
             int acc = 0, next = -1;
             const double rt1 = rt_now();
             const unsigned long long rs1 = rt_seq();
             if (!m.verify(tok, drafts, temperature, top_p, top_k, min_p, seed, counter, acc, next, err)) return false;
-            g_rt.verify += rt_now() - rt1;
+            const double ver_dt = rt_now() - rt1;
+            g_rt.verify += ver_dt;
             g_rt.verify_d += rt_seq() - rs1;
             ++g_rt.spec_rounds;
             if (g_round_log != nullptr) {   // DS4_ROUND_LOG: tag, drafts offered, accepted, the confidences
@@ -426,6 +534,28 @@ bool round(strata::ds4::Model& m, int tok, int room, bool spec, float conf_min, 
             g_dspark_adapt.on_spec(rt_now() - rt0, acc + 1);
             offered = keep;
             accepted = acc;
+            if (tel != nullptr) {
+                strata::ds4::TreeVerifyMeta meta;
+                meta.used_tree = false;
+                meta.tree_nodes = keep + 1;
+                meta.tree_depth = keep;
+                meta.max_width = 1;
+                meta.branching_factor = 1.0;
+                meta.primary_spine_acc = acc;
+                meta.acc_dspark_mtp = acc;
+                meta.reject_depth = (acc < keep) ? acc : -1;
+                for (int i = 0; i < acc; ++i) {
+                    meta.acc_conf_sum += conf[(size_t) i];
+                    ++meta.acc_conf_n;
+                }
+                if (acc < keep) {
+                    meta.rej_conf_sum += conf[(size_t) acc];
+                    ++meta.rej_conf_n;
+                }
+                meta.propose_ms = draft_dt;
+                meta.verify_ms = ver_dt;
+                tel->record_round(offered, accepted, meta);
+            }
             return true;
         }
     }
@@ -436,7 +566,8 @@ bool round(strata::ds4::Model& m, int tok, int room, bool spec, float conf_min, 
             int acc = 0, next = -1;
             const double rt1 = rt_now();
             if (!m.verify(tok, sdrafts, temperature, top_p, top_k, min_p, seed, counter, acc, next, err)) return false;
-            g_rt.verify += rt_now() - rt1;
+            const double ver_dt = rt_now() - rt1;
+            g_rt.verify += ver_dt;
             ++g_rt.spec_rounds;
             ++g_rt.rounds;
             g_suffix.record((int) sdrafts.size(), acc);
@@ -445,6 +576,19 @@ bool round(strata::ds4::Model& m, int tok, int room, bool spec, float conf_min, 
             out.push_back(next);
             offered = (int) sdrafts.size();
             accepted = acc;
+            if (tel != nullptr) {
+                strata::ds4::TreeVerifyMeta meta;
+                meta.used_tree = false;
+                meta.tree_nodes = offered + 1;
+                meta.tree_depth = offered;
+                meta.max_width = 1;
+                meta.branching_factor = 1.0;
+                meta.primary_spine_acc = acc;
+                meta.acc_suffix_spine = acc;
+                meta.reject_depth = (acc < offered) ? acc : -1;
+                meta.verify_ms = ver_dt;
+                tel->record_round(offered, accepted, meta);
+            }
             return true;
         }
     }
@@ -458,6 +602,7 @@ bool round(strata::ds4::Model& m, int tok, int room, bool spec, float conf_min, 
     g_rt.step += step_dt;
     g_rt.step_d += rt_seq() - rs2;
     ++g_rt.steps;
+    if (tel != nullptr) tel->record_plain(step_dt);
     return true;
 }
 
@@ -467,6 +612,7 @@ struct Req {
     int top_k = 64;
     unsigned long long seed = 0;
     int spec = -1;          // spec=0|1: this request drafts or not (-1: as the engine was started)
+    int draft_tree = -1;    // draft_tree=0|1|2..16: per-request override (-1: engine default)
     float conf = -1.0f;     // dspark_conf=F: the drafts' confidence floor for this request (-1: the engine's)
     long long pin = 0;      // pin=N: the first N prompt tokens are a start other requests share (a system prompt and its
                             // tools): the state at N is kept as a checkpoint, so another agent behind the same start
@@ -611,6 +757,7 @@ bool parse_gen(const std::string& line, Req& r, bool geni) {
         else if (k == "min_p") r.min_p = std::strtof(v.c_str(), nullptr);
         else if (k == "seed") r.seed = std::strtoull(v.c_str(), nullptr, 10);
         else if (k == "spec") r.spec = std::atoi(v.c_str()) != 0;
+        else if (k == "draft_tree") r.draft_tree = std::max(0, std::atoi(v.c_str()));
         else if (k == "dspark_conf") r.conf = std::strtof(v.c_str(), nullptr);
         else if (k == "pin") r.pin = std::atoll(v.c_str());
         else if (k == "shared") r.shared = std::atoll(v.c_str());
@@ -636,6 +783,13 @@ bool parse_gen(const std::string& line, Req& r, bool geni) {
 
 int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float conf_min, const std::string& pack) {
     std::vector<int> eos = parse_ids(eos_list);
+    // DS4_ROUND_LOG in serve mode: the per-round acceptance/confidence log (spec_eval opened it itself).
+    if (g_round_log == nullptr) {
+        if (const char* f = std::getenv("DS4_ROUND_LOG")) {
+            g_round_log = std::fopen(f, "wb");
+            if (g_round_log != nullptr) std::setvbuf(g_round_log, nullptr, _IOLBF, 0);
+        }
+    }
     for (const std::string& l : m.info_lines()) std::printf("%s\n", l.c_str());
     if (m.seq_count() > 1)   // (--parallel: n conversations at once, GEN rid=<id>)
         std::printf("READY %lld stop multi=%d\n", (long long) m.max_context(), m.seq_count());
@@ -1553,6 +1707,8 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         m.begin_request();   // (DISK_SKIP_AUTO: between requests only)
         Prompt P;
         if (!prompt_in(r, geni, "", [&in] { return in.stop.load(); }, P)) continue;
+        static unsigned long long round_gen = 0;
+        g_round_tag = "g" + std::to_string(++round_gen) + ",p" + std::to_string(r.ids.size()) + ",from" + std::to_string(P.from);
         const double t0 = P.t0;
         const size_t from = P.from;
         std::string err;
@@ -1561,6 +1717,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         const char* finish = "length";
         const long long limit = r.max_new > 0 ? r.max_new : m.max_context() - (long long) r.ids.size();
         long long d_off = 0, d_acc = 0;
+        strata::ds4::SpecTreeTelemetry req_tel;
         bool cool = false;
         strata::ds4::sched::RunawayDetector runaway;
         runaway.init(strata::ds4::sched::RunawayCfg::get(), r.ids.data(), r.ids.size());
@@ -1633,7 +1790,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 const bool try_spec = (r.spec < 0 ? spec : r.spec != 0) && !cool;
                 if (!round(m, tok, room, try_spec, r.conf >= 0 ? r.conf : conf_min, r.temperature, r.top_p, r.top_k,
                            r.min_p, r.seed, counter, got,
-                           off, acc, err, r.cum)) {
+                           off, acc, err, r.cum, r.draft_tree, g_tree_cfg.spec_stats ? &req_tel : nullptr)) {
                     if (gpu_fatal_text(err)) die_gpu_fatal(err);
                     std::fprintf(stderr, "ds4: %s\n", err.c_str());
                     finish = "cancel";
@@ -1641,7 +1798,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 }
                 d_off += off;
                 d_acc += acc;
-                cool = try_spec && m.draft_block() > 0 && off == 0;
+                cool = dspark_cool_enabled() && try_spec && m.draft_block() > 0 && off == 0;
                 std::reverse(got.begin(), got.end());
                 dump_rows();
             }
@@ -1670,6 +1827,10 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                      s.experts ? 100.0 * (double) s.cpu_experts / (double) s.experts : 0.0);
         if (d_off > 0) std::fprintf(stderr, "maya ds4 serve: drafts %lld of %lld kept; %s\n", d_acc, d_off,
                                     per_position(s_dec, s).c_str());
+        if (g_tree_cfg.spec_stats) {
+            const double tps = t2 > t1 ? 1000.0 * (double) produced / (t2 - t1) : 0.0;
+            std::fprintf(stderr, "[SPEC_STATS] %s\n", req_tel.format_json(tps, t1 - t0).c_str());
+        }
         if (nan_stop) {   // (its state holds the NaNs: the next request starts from nothing)
             m.reset();
             held.clear();
@@ -1699,6 +1860,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             int tok = -1;                     // written next, not fed yet
             std::vector<int> got;             // a round's tokens still to write, the last first
             strata::ds4::sched::RunawayDetector runaway;   // stack-resident <= 2 KiB loop guard
+            strata::ds4::SpecTreeTelemetry tel;
         };
         const int nseq = m.seq_count();
         std::vector<long long> seq_rid((size_t) nseq, -1);   // the request in each conversation (-1: idle)
@@ -1775,6 +1937,10 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                          a.t1 > a.P.t0 ? 1000.0 * (double) (a.r.ids.size() - a.P.from) / (a.t1 - a.P.t0) : 0.0,
                          a.produced, t2 - a.t1, t2 > a.t1 ? 1000.0 * (double) a.produced / (t2 - a.t1) : 0.0,
                          acts.size() + 1, a.d_acc, a.d_off);
+            if (g_tree_cfg.spec_stats) {
+                const double tps = t2 > a.t1 ? 1000.0 * (double) a.produced / (t2 - a.t1) : 0.0;
+                std::fprintf(stderr, "[SPEC_STATS] %s\n", a.tel.format_json(tps, a.t1 - a.P.t0).c_str());
+            }
             release(a);
         };
         // one round of the running requests: each writes its next token, the model makes the next ones (a plain step, its rounds with
@@ -1911,14 +2077,15 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             int off = 0, acc = 0;
             const bool try_spec = (a.r.spec < 0 ? spec : a.r.spec != 0) && !a.cool;
             if (!round(m, a.tok, room, try_spec, a.r.conf >= 0 ? a.r.conf : conf_min, a.r.temperature, a.r.top_p,
-                       a.r.top_k, a.r.min_p, a.r.seed, a.counter, a.got, off, acc, err, a.r.cum)) {
+                       a.r.top_k, a.r.min_p, a.r.seed, a.counter, a.got, off, acc, err, a.r.cum, a.r.draft_tree,
+                       g_tree_cfg.spec_stats ? &a.tel : nullptr)) {
                 std::fprintf(stderr, "ds4: %s\n", err.c_str());
                 a.finish = "cancel";
                 a.done = true;
             } else {
                 a.d_off += off;
                 a.d_acc += acc;
-                a.cool = try_spec && m.draft_block() > 0 && off == 0;
+                a.cool = dspark_cool_enabled() && try_spec && m.draft_block() > 0 && off == 0;
                 std::reverse(a.got.begin(), a.got.end());
                 a.tok = a.got.back();
                 a.got.pop_back();
@@ -2003,9 +2170,19 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 const float cum_min = a.r.cum >= 0 ? a.r.cum : dspark_cum_default(m);
                 int keep = 0;
                 float cum = 1.0f;
-                while (keep < (int) d.size() && keep < room - 1 && keep < g_spec_depth && conf[(size_t) keep] >= cmin &&
-                       (cum *= conf[(size_t) keep]) >= cum_min)
-                    ++keep;
+                const bool first_always = dspark_first_always();
+                while (keep < (int) d.size() && keep < room - 1 && keep < g_spec_depth) {
+                    const float cf = conf[(size_t) keep];
+                    if (keep == 0 && first_always) {
+                        cum *= cf;
+                        ++keep;
+                        continue;
+                    }
+                    if (cf >= cmin && (cum *= cf) >= cum_min)
+                        ++keep;
+                    else
+                        break;
+                }
                 d.resize((size_t) keep);
                 any = any || keep > 0;
             }
@@ -2016,15 +2193,19 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                     sv.push_back(a->seq);
                     tv.push_back(a->tok);
                 }
+                const double sm_t0 = g_tree_cfg.spec_stats ? rt_now() : 0.0;
                 if (!m.step_multi(sv.data(), tv.data(), nn, err)) cancel_all();
-                else
+                else {
+                    const double sm_dt = g_tree_cfg.spec_stats ? (rt_now() - sm_t0) : 0.0;
                     for (int i = 0; i < nn; ++i) {
                         Act& a = *need[(size_t) i];
                         penalties(a.r);
                         a.tok = m.sample_multi(i, a.r.temperature, a.r.top_p, a.r.top_k, a.r.min_p, a.r.seed,
                                                a.counter++);
-                        a.cool = tried[(size_t) i] != 0;   // (its drafter tried and kept none: rests a round)
+                        a.cool = dspark_cool_enabled() && tried[(size_t) i] != 0;   // (its drafter tried and kept none: rests a round)
+                        if (g_tree_cfg.spec_stats) a.tel.record_plain(sm_dt);
                     }
+                }
             } else {
                 std::vector<std::vector<int>> rows((size_t) nn);
                 std::vector<const int*> tp((size_t) nn);
@@ -2036,8 +2217,10 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                     lens[(size_t) i] = (int) rows[(size_t) i].size();
                     sv[(size_t) i] = need[(size_t) i]->seq;
                 }
+                const double vm_t0 = g_tree_cfg.spec_stats ? rt_now() : 0.0;
                 if (!m.step_multi_spec(sv.data(), tp.data(), lens.data(), nn, err)) cancel_all();
-                else
+                else {
+                    const double vm_dt = g_tree_cfg.spec_stats ? (rt_now() - vm_t0) : 0.0;
                     for (int i = 0; i < nn; ++i) {
                         Act& a = *need[(size_t) i];
                         const std::vector<int>& d = drafts[(size_t) i];
@@ -2051,13 +2234,31 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                         a.counter += (unsigned long long) acc + 1;
                         a.d_off += (long long) d.size();
                         a.d_acc += acc;
-                        a.cool = tried[(size_t) i] && d.empty();
+                        a.cool = dspark_cool_enabled() && tried[(size_t) i] && d.empty();
+                        if (g_tree_cfg.spec_stats) {
+                            if (d.empty()) {
+                                a.tel.record_plain(vm_dt);
+                            } else {
+                                strata::ds4::TreeVerifyMeta meta;
+                                meta.used_tree = false;
+                                meta.tree_nodes = (int) d.size() + 1;
+                                meta.tree_depth = (int) d.size();
+                                meta.max_width = 1;
+                                meta.branching_factor = 1.0;
+                                meta.primary_spine_acc = acc;
+                                meta.acc_dspark_mtp = acc;
+                                meta.reject_depth = (acc < (int) d.size()) ? acc : -1;
+                                meta.verify_ms = vm_dt;
+                                a.tel.record_round((int) d.size(), acc, meta);
+                            }
+                        }
                         a.got.assign(d.begin(), d.begin() + acc);
                         a.got.push_back(next);
                         std::reverse(a.got.begin(), a.got.end());
                         a.tok = a.got.back();
                         a.got.pop_back();
                     }
+                }
             }
             }
         }
@@ -2878,6 +3079,11 @@ int main(int argc, char** argv) {
     std::string images, enc_rgb, enc_out;
     std::string score_ids, score_out, prof_ids, spec_ids;
     int enc_w = 0, enc_h = 0;
+    if (const char* ev = std::getenv("STRATA_DSV41_TREE")) o.draft_tree = std::max(0, std::atoi(ev));
+    else if (const char* ev2 = std::getenv("DS4_DRAFT_TREE")) o.draft_tree = std::max(0, std::atoi(ev2));
+    if (const char* ev = std::getenv("STRATA_SPEC_STATS")) g_tree_cfg.spec_stats = std::atoi(ev) != 0;
+    else if (const char* ev2 = std::getenv("DS4_SPEC_STATS")) g_tree_cfg.spec_stats = std::atoi(ev2) != 0;
+    if (const char* ev = std::getenv("DS4_DRAFT_TREE_ADAPT")) g_tree_cfg.adapt = std::atoi(ev) != 0;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto val = [&](const char* what) -> std::string {
@@ -2923,7 +3129,10 @@ int main(int argc, char** argv) {
             o.experts = v == "auto" ? -1 : std::max(1, std::atoi(v.c_str()));
         }
         else if (a == "--dspark-block") o.dspark_block = std::max(0, std::atoi(val("--dspark-block").c_str()));
+        else if (a == "--dspark-tp") o.dspark_tp = std::max(1, std::atoi(val("--dspark-tp").c_str()));
         else if (a == "--dspark-depth") g_spec_depth = std::max(1, std::atoi(val("--dspark-depth").c_str()));
+        else if (a == "--draft-tree") o.draft_tree = std::max(0, std::atoi(val("--draft-tree").c_str()));
+        else if (a == "--spec-stats") g_tree_cfg.spec_stats = true;
         else if (a == "--tp") o.tp = std::max(1, std::atoi(val("--tp").c_str()));
         else if (a == "--prefill-chunk") o.prefill_chunk = std::max(0, std::atoi(val("--prefill-chunk").c_str()));
         else if (a == "--threads") o.threads = val("--threads") != "off";
@@ -3027,6 +3236,7 @@ int main(int argc, char** argv) {
     if (m.is_tight_vram() && m.draft_block() > 0 && std::getenv("DS4_NO_DSPARK_BACKOFF") == nullptr) {
         g_dspark_adapt.active = true;
     }
+    g_tree_cfg.draft_tree = o.draft_tree;
     if (!o.vision_only) std::fprintf(stderr, "%s", m.describe().c_str());
     if (const char* idle = std::getenv("DS4_TEST_IDLE_MS")) std::this_thread::sleep_for(std::chrono::milliseconds(std::atoi(idle)));   // (tests: a person typing)
     if (serve_mode) return serve(m, eos, spec, o.dspark_conf, o.pack);
@@ -3125,6 +3335,7 @@ int main(int argc, char** argv) {
     double t_prev = t1;
     unsigned long long counter = 0;
     long long d_off = 0, d_acc = 0, rounds = 0;
+    strata::ds4::SpecTreeTelemetry cli_tel;
     bool cool = false;
     if (n > 0) {
         int tok = m.sample(temp, 1.0f, temp > 0 ? 64 : 1, 0.0f, cli_seed, counter++);
@@ -3155,14 +3366,15 @@ int main(int argc, char** argv) {
                 int off = 0, acc = 0;
                 const bool try_spec = spec && !cool;
                 if (!round(m, tok, n - (int) out.size(), try_spec, o.dspark_conf, temp, 1.0f, temp > 0 ? 64 : 1, 0.0f,
-                           cli_seed, counter, got, off, acc, err)) {
+                           cli_seed, counter, got, off, acc, err, -1.0f, -1,
+                           g_tree_cfg.spec_stats ? &cli_tel : nullptr)) {
                     std::fprintf(stderr, "maya-ds4: %s\n", err.c_str());
                     return 1;
                 }
                 d_off += off;
                 d_acc += acc;
                 ++rounds;
-                cool = try_spec && m.draft_block() > 0 && off == 0;
+                cool = dspark_cool_enabled() && try_spec && m.draft_block() > 0 && off == 0 && !g_tree_cfg.enabled();
                 std::reverse(got.begin(), got.end());
             }
             tok = got.back();
@@ -3265,6 +3477,10 @@ int main(int argc, char** argv) {
                      (s.prof_ms[0] - s0.prof_ms[0]) / pt, (s.prof_ms[1] - s0.prof_ms[1]) / pt,
                      (s.prof_ms[2] - s0.prof_ms[2]) / pt, (s.prof_ms[3] - s0.prof_ms[3]) / pt,
                      (s.prof_ms[4] - s0.prof_ms[4]) / pt, (s.prof_ms[5] - s0.prof_ms[5]) / pt);
+    }
+    if (g_tree_cfg.spec_stats) {
+        const double tps = out.size() > 1 && t2 > t1 ? 1000.0 * (double) (out.size() - 1) / (t2 - t1) : 0.0;
+        std::fprintf(stderr, "[SPEC_STATS] %s\n", cli_tel.format_json(tps, t1 - t0).c_str());
     }
     if (df != nullptr) std::fclose(df);
     m.save_profile();

@@ -2753,7 +2753,7 @@ class OutputParser:
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
                  recover: bool = False, declared_only: bool = False, deferred: bool = False,
-                 parse_tools: bool = True):
+                 parse_tools: bool = True, leak_guard: bool = False):
         self.state = "reasoning" if thinking else "content"
         self.buf = ""
         self.lead = False
@@ -2767,6 +2767,10 @@ class OutputParser:
         # the client has no tool to run).  The Responses route leaves it off: a Codex compaction request keeps its
         # conversation's tools in the prompt only, and its calls come back as before.
         self.declared_only = declared_only
+        # 2026-12-29 (AC922 DS4.1): drop malformed/undeclared tool-call envelopes and the tail after a stray `</think>`
+        # instead of sending them as the answer.  Off by default; the deployment's config "leak_guard": true turns it
+        # on (the server sets the attribute on the parser it builds, whatever parser subclass the model uses).
+        self.leak_guard = leak_guard
         # A declared namespace.member tool is also accepted as namespace__member (PR #3556),
         # namespace=member (Qwen writes the <function= tag's equals sign into the name),
         # namespace_member (one underscore dropped), and the bare member when exactly one
@@ -3715,6 +3719,24 @@ class OutputParser:
     def _feed(self) -> list[Event]:
         out: list[Event] = []
         while True:
+            if self.state == "tail":
+                # leak_guard: an answer followed by a stray `</think>` and its own repeat — keep only the answer.
+                self.buf = ""
+                return out
+            if self.state == "leak":
+                # leak_guard: an envelope that cannot be a call is dropped whole.  A new <tool_call> inside it (the
+                # previous junk block never closed) is looked at again; nothing is emitted while dropping.
+                end = self.buf.find(CALL_END)
+                nxt = self.buf.find(CALL_START)
+                if end >= 0 and (nxt < 0 or end < nxt):
+                    self.buf = self.buf[end + len(CALL_END):]
+                    self.state, self.lead = "content", True
+                    continue
+                if nxt >= 0:
+                    self.buf = self.buf[nxt:]
+                    self.state = "content"
+                    continue
+                return out
             if self.state == "rcall":
                 # #804: a `<tool_call>` inside the reasoning, with tools declared.  It is held whole (never streamed
                 # as a call) until it ends: a declared name is then a tool call, anything else stays reasoning text.
@@ -3929,6 +3951,18 @@ class OutputParser:
                     self.buf, self.lead = stripped, False
                 i = self.buf.find(CALL_START) if self.parse_tools else -1
                 stray = self._stray_think_at() if self.after_think else -1
+                if self.leak_guard:
+                    k = self.buf.find(THINK_END)
+                    if k >= 0 and (i < 0 or k < i):
+                        # 2026-12-29: DeepSeek-V4.1-Flash writes "<answer></think><repeat>" (the thinking itself is
+                        # already in reasoning_content); a `</think>` in the answer is a stray.  Keep the answer
+                        # before it, drop the tag and the repeated copy after it.  With a call opener before the tag,
+                        # the call branch runs first (a junk envelope is dropped there, a real call still delivered).
+                        if k and self.buf[:k].strip():
+                            out.append(Event("content", self._track(self.buf[:k])))
+                        self.buf = ""
+                        self.state = "tail"
+                        return out
                 if stray >= 0 and (i < 0 or stray < i):
                     # #4077: the reasoning ended at a `</think>` the model wrote while thinking (quoting the format on a
                     # line of its own), and this is the one that ends it.  What came between was reasoning, already sent
@@ -3981,14 +4015,14 @@ class OutputParser:
                     # Hold a partial tag AND the newlines before it: if a tool call follows, they are dropped,
                     # so emitting them early would make streamed and whole outputs differ.
                     if self.parse_tools:
-                        tags = (CALL_START, THINK_END) if self.after_think else (CALL_START,)
+                        tags = (CALL_START, THINK_END) if (self.after_think or self.leak_guard) else (CALL_START,)
                         if self.recover and self.schemas:
                             tags += (FUNCTION_CALLS_START, "<invoke ")
                         # the start of a closing tag waits for the next characters too, so a reply that ends on one ("\n</"
                         # after its calls) can drop it at finish() instead of having already sent it
                         tags += _CLOSING_HOLD
                     else:                                        # tool_choice "none": no call can open here, only a stray `</think>` can
-                        tags = (THINK_END,) if self.after_think else ()
+                        tags = (THINK_END,) if (self.after_think or self.leak_guard) else ()
                     j = len(self.buf) - self._hold(self.buf, tags)
                     if self.recover and self.schemas:            # a line that may be becoming a bare <function=
                         k = self.buf.rfind("\n") + 1
@@ -4109,6 +4143,23 @@ class OutputParser:
                         is_call = None     # only declared names gain whitespace normalization
                 is_partial = FUNC_START.startswith(after) or re.fullmatch(r"<function=\s*[^<>\s]*\s*", after)
                 if not is_call and not is_partial:
+                    if self.leak_guard and after.startswith("<function"):
+                        # 2026-12-29: `<function_unused_default>` / `<function=name? no>` — a broken call opener, not
+                        # answer text.  A bare "<function" may still receive its '=' in the next delta: hold like a
+                        # partial tag; once the shape is known to be broken, swallow the envelope.
+                        if len(after) <= len("<function"):
+                            j = i
+                            while j > 0 and self.buf[j - 1] == "\n":
+                                j -= 1
+                            if j > 0:
+                                out.append(Event("content", self._track(self.buf[:j])))
+                                self.buf = self.buf[j:]
+                            return out
+                        if i and self.buf[:i].strip():
+                            out.append(Event("content", self._track(self.buf[:i].rstrip("\n"))))
+                        self.buf = self.buf[body_start:]
+                        self.state = "leak"
+                        continue
                     out.append(Event("content", self._track(self.buf[:body_start])))
                     self.buf = self.buf[body_start:]
                     continue
@@ -4136,6 +4187,14 @@ class OutputParser:
                         self.unread += 1                 # logged by the server: otherwise "the model ignored my tool" is the only clue
                         if len(self.unread_names) < 5:
                             self.unread_names.append(after[len(FUNC_START):gt].strip()[:80])
+                        if self.leak_guard:
+                            # 2026-12-29: an envelope naming a tool this request did not declare is a template leak,
+                            # not an answer.  Keep the prose before it, swallow the envelope.
+                            if i and self.buf[:i].strip():
+                                out.append(Event("content", self._track(self.buf[:i].rstrip("\n"))))
+                            self.buf = self.buf[body_start:]
+                            self.state = "leak"
+                            continue
                         out.append(Event("content", self._track(self.buf[:body_start])))
                         self.buf = self.buf[body_start:]
                         continue
@@ -4245,6 +4304,11 @@ class OutputParser:
         how the turn ended: calls waiting from the reasoning become real calls only on a natural stop (None = stop);
         a turn cut by max tokens (or cancelled, or failed) keeps them as reasoning text (#1058)."""
         out = []
+        if self.state in ("leak", "tail"):
+            # leak_guard: an envelope that never closed, or the tail after a stray </think>, is dropped.
+            self.buf, self._held = "", ""
+            self.state = "content"
+            return out
         self._restore_scan_body()               # #4686: the call body moved out while it streamed comes back first
         if self._held:
             self.buf, self._held = self.buf + self._held, ""

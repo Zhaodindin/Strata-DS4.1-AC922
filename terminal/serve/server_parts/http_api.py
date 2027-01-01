@@ -1069,6 +1069,16 @@ def tool_call_recovery_setting(cfg: dict) -> bool:
     return recovery
 
 
+def leak_guard_setting(cfg: dict) -> bool:
+    """The config's "leak_guard" (2026-12-29, AC922 DS4.1): drop a tool-call envelope whose function name is
+    undeclared or malformed from the answer instead of sending it as text, and keep only the answer before a stray
+    `</think>` in it.  Off unless the config says true."""
+    guard = cfg.get("leak_guard", False)
+    if not isinstance(guard, bool):
+        raise SystemExit(f"[strata] config \"leak_guard\" must be true or false, not {guard!r}")
+    return guard
+
+
 #: #5787: the switch that turns the server's own crash reporter off.
 FAULTHANDLER_OFF = "STRATA_NO_FAULTHANDLER"
 

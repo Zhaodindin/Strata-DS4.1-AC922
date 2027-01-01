@@ -346,6 +346,7 @@ from serve.server_parts.http_api import (  # noqa: F401  (moved unchanged, file 
     shared_preserve,
     split_joined_args,
     tool_call_recovery_setting,
+    leak_guard_setting,
     undeclared_tool_calls_setting,
     warn_budget_over_ram,
     warn_tight_ram,
@@ -6503,6 +6504,7 @@ class Service:
         self.anthropic_think_unasked = True               # #278: "anthropic_thinking": "on_request" -> False
         self.undeclared_tool_calls = "text"               # #4622: config "undeclared_tool_calls": "call" hands a call of an undeclared name to the client
         self.tool_call_recovery = True                    # default on (0.2.8): tool calls in forms next to the template's; config "tool_call_recovery": false turns it off
+        self.leak_guard = False                           # 2026-12-29: config "leak_guard": drop malformed/undeclared tool-call envelopes and stray-</think> tails
         # (a): a reply to a request with tools that ends in tool-call markup that is no call is written again once (default
         # on; STRATA_TOOL_MARKUP_RETRY=0 is the way back to sending it as text)
         self.tool_markup_retry = os.environ.get("STRATA_TOOL_MARKUP_RETRY", "1").strip().lower() not in ("0", "off", "false", "no")
@@ -9304,6 +9306,8 @@ class Service:
             parser = self.parser_cls(thinking=thinking, tools=with_history_tools(tools, sampling), stream_tools=True,
                                      recover=self.tool_call_recovery, declared_only=declared_only,
                                      deferred=deferred or self.undeclared_tool_calls == "call")   # #4622: opt-in, as for a deferred tool
+        if not raw and parse_tools:
+            parser.leak_guard = self.leak_guard      # 2026-12-29: config "leak_guard" (AC922 DS4.1 answer junk)
         if self.opencc is not None and not raw:
             parser.display_filter = ToolArgDisplayFilter(self.opencc)
         inkling_special_ids = None
@@ -9983,8 +9987,10 @@ class Service:
                                               else self.parser_cls(thinking=False,
                                                                    tools=with_history_tools(tools, sampling),
                                                                    stream_tools=True, recover=self.tool_call_recovery,
-                                                                   declared_only=declared_only,
+                                                                  declared_only=declared_only,
                                                                    deferred=deferred or self.undeclared_tool_calls == "call"))
+                                    if parse_tools:
+                                        parser.leak_guard = self.leak_guard
                                     if self.opencc is not None and not raw:
                                         parser.display_filter = ToolArgDisplayFilter(self.opencc)
                                     detok, tail, parser_done, force, budget = Detokenizer(self.tok), "", False, None, None
@@ -14431,6 +14437,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         raise SystemExit(f"[strata] config anthropic_thinking must be \"model\" or \"on_request\", not {mode!r}")
     svc.anthropic_think_unasked = mode == "model"
     svc.tool_call_recovery = tool_call_recovery_setting(cfg)
+    svc.leak_guard = leak_guard_setting(cfg)
     svc.undeclared_tool_calls = undeclared_tool_calls_setting(cfg)
     retry = cfg.get("tool_markup_retry", True)         # (a): false (or STRATA_TOOL_MARKUP_RETRY=0) sends the markup as text
     if not isinstance(retry, bool):
