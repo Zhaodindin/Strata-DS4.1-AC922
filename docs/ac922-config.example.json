@@ -13,15 +13,12 @@
     "on",
     "--vision-mode",
     "gpu",
-    "--vision-resident",
     "--dspark",
     "on",
     "--dspark-conf",
     "0.65",
     "--dspark-block",
     "6",
-    "--dspark-tp",
-    "3",
     "--mmap-experts",
     "on",
     "--reserve-mib",
@@ -30,9 +27,12 @@
     "160",
     "--prefill-chunk",
     "3072",
+    "--vision-resident",
     "--tp",
     "3",
-    "--spec-stats"
+    "--spec-stats",
+    "--dspark-tp",
+    "3"
   ],
   "cwd": "/path/to/Strata-DS4.1-AC922",
   "tokenizer": "/path/to/pack/tokenizer",
@@ -44,14 +44,24 @@
   ],
   "port": 18080,
   "engine_ready_s": 3600,
-  "gpu": [0, 1, 2, 3, 4, 5],
+  "gpu": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5
+  ],
   "gpus_asked": true,
   "host": "127.0.0.1",
   "api_key": "none",
-  "sampling": {
-    "repetition_penalty": 1.05,
-    "penalty_last_n": 256
+  "billing": {
+    "currency": "CNY",
+    "input_cache_hit_per_million": 0.04,
+    "input_cache_miss_per_million": 2.0,
+    "output_per_million": 8.0
   },
+  "usage_log": "usage-tokens.jsonl",
   "env": {
     "STRATA_DS4_RAM_SKIP_W": "0.10",
     "STRATA_DS4_DISK_SKIP_W": "0.20",
@@ -82,5 +92,14 @@
     "DS4_AR_WIN_PEER": "1",
     "DS4_HEAD_SPLIT": "1",
     "DS4_ATTN_SPLIT": "1"
-  }
+  },
+  "leak_guard": true,
+  "sampling": {
+    "repetition_penalty": 1.05,
+    "penalty_last_n": 256
+  },
+  "engine_silence_s": 1800,
+  "before_load": "/path/to/before-load-gpu-reset.sh",
+  "before_load_timeout_s": 300,
+  "before_load_strict": true
 }
